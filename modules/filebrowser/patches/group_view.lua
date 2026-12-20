@@ -225,12 +225,14 @@ local function get_group_collate(tab_id)
     local group_collate = cfg and cfg.group_view and cfg.group_view.group_collate
     local stored = group_collate and group_collate[tab_id]
     if stored == "title_natural" or stored == "count" then return stored end
+    if tab_id == "tags" and stored == "manual" then return stored end
     return "title"
 end
 
 local function set_group_collate(tab_id, collate)
     if tab_id ~= "series" and tab_id ~= "languages" and tab_id ~= "tags" then return end
-    if collate ~= "title" and collate ~= "title_natural" and collate ~= "count" then return end
+    if collate ~= "title" and collate ~= "title_natural" and collate ~= "count"
+            and not (tab_id == "tags" and collate == "manual") then return end
     local cfg = load_zen_config()
     if type(cfg) ~= "table" then return end
     if type(cfg.group_view) ~= "table" then cfg.group_view = {} end
@@ -291,6 +293,95 @@ local function set_detail_reverse(tab_id, group_name, reverse)
         cfg.group_view.detail_reverse[tab_id][group_name] = nil
     end
     save_zen_config(cfg)
+end
+
+local function normalize_manual_order(order)
+    local normalized = {}
+    local seen = {}
+    for _i, value in ipairs(type(order) == "table" and order or {}) do
+        if type(value) == "string" and value ~= "" and not seen[value] then
+            normalized[#normalized + 1] = value
+            seen[value] = true
+        end
+    end
+    return normalized
+end
+
+local function get_tags_manual_order()
+    local cfg = load_zen_config()
+    local group_view = cfg and cfg.group_view
+    return group_view and normalize_manual_order(group_view.tags_manual_order) or {}
+end
+
+local function set_tags_manual_order(order)
+    local cfg = load_zen_config()
+    if type(cfg) ~= "table" then return end
+    if type(cfg.group_view) ~= "table" then cfg.group_view = {} end
+    cfg.group_view.tags_manual_order = normalize_manual_order(order)
+    save_zen_config(cfg)
+    rebuild_home()
+end
+
+local function get_tag_books_manual_order(group_name)
+    local cfg = load_zen_config()
+    local group_view = cfg and cfg.group_view
+    local orders = group_view and group_view.tag_books_manual_order
+    return type(orders) == "table" and normalize_manual_order(orders[group_name]) or {}
+end
+
+local function set_tag_books_manual_order(group_name, order)
+    if type(group_name) ~= "string" or group_name == "" then return end
+    local cfg = load_zen_config()
+    if type(cfg) ~= "table" then return end
+    if type(cfg.group_view) ~= "table" then cfg.group_view = {} end
+    if type(cfg.group_view.tag_books_manual_order) ~= "table" then
+        cfg.group_view.tag_books_manual_order = {}
+    end
+    cfg.group_view.tag_books_manual_order[group_name] = normalize_manual_order(order)
+    save_zen_config(cfg)
+end
+
+local function apply_manual_order(items, order, key_func)
+    if type(items) ~= "table" or #items < 2 then return items end
+    local by_key = {}
+    for _i, item in ipairs(items) do
+        local key = key_func(item)
+        if type(key) == "string" and key ~= "" then by_key[key] = item end
+    end
+
+    local ordered = {}
+    local used = {}
+    for _i, key in ipairs(order or {}) do
+        local item = by_key[key]
+        if item and not used[key] then
+            ordered[#ordered + 1] = item
+            used[key] = true
+        end
+    end
+
+    -- New tags/books not present in a saved order are appended alphabetically.
+    local remaining = {}
+    for _i, item in ipairs(items) do
+        local key = key_func(item)
+        if not used[key] then remaining[#remaining + 1] = item end
+    end
+    local compare = title_sort.comparator(false)
+    table.sort(remaining, function(a, b)
+        return compare(key_func(a), key_func(b))
+    end)
+    for _i, item in ipairs(remaining) do ordered[#ordered + 1] = item end
+    return ordered
+end
+
+local function apply_manual_path_order(files, order)
+    local items = {}
+    for _i, path in ipairs(files or {}) do
+        items[#items + 1] = { path = path }
+    end
+    local ordered = apply_manual_order(items, order, function(item) return item.path end)
+    local paths_order = {}
+    for _i, item in ipairs(ordered) do paths_order[#paths_order + 1] = item.path end
+    return paths_order
 end
 
 -- True when up-folder items should be shown (mirrors browser_hide_up_folder config).
@@ -462,6 +553,7 @@ local function build_group_item_table(groups, data_type)
             mandatory   = tostring(count) .. " " .. icons.file_count,
             _zen_files  = files,
             _zen_type   = data_type,
+            _zen_order_key = tostring(group.author or group.series or group.language or group.tag or display),
             _zen_author = group.author,
             _zen_group  = (data_type == "series") and group or nil,
         })
@@ -482,6 +574,9 @@ local function build_group_item_table(groups, data_type)
                     return compare(a._zen_author, b._zen_author)
                 end)
             end
+        elseif data_type == "tags" and get_group_collate(data_type) == "manual" then
+            items = apply_manual_order(items, get_tags_manual_order(),
+                function(item) return item._zen_order_key end)
         elseif data_type == "series" or data_type == "languages" or data_type == "tags" then
             local collate = get_group_collate(data_type)
             local compare = title_sort.comparator(collate == "title_natural")
@@ -506,6 +601,7 @@ local function build_group_item_table(groups, data_type)
     -- Apply reverse sort if enabled.
     if (data_type == "authors" or data_type == "series"
             or data_type == "languages" or data_type == "tags")
+            and get_group_collate(data_type) ~= "manual"
             and get_group_reverse(data_type) and #items > 0 then
         -- Reverse the array (skip the placeholder)
         if items[1].text ~= empty_message then
@@ -635,6 +731,34 @@ local function showDisplayModeDialog(menu, tab_id, group_name)
     UIManager:show(view_dialog)
 end
 
+local function showManualTagsOrder(menu)
+    local _ = require("gettext")
+    local ok_db, db = pcall(require, "common/db_bookinfo")
+    if not ok_db or type(db.getGroupedByTags) ~= "function" then return end
+
+    set_group_collate("tags", "manual")
+    set_group_reverse("tags", false)
+    local items = {}
+    for _i, item in ipairs(build_group_item_table(db.getGroupedByTags(), "tags")) do
+        if not item._zen_empty_placeholder then items[#items + 1] = item end
+    end
+    rebuild_root_menu("tags", menu or _tags_menu)
+    local ArrangeList = require("common/ui/zen_arrange_list")
+    ArrangeList.show{
+        title = _("Order tags manually"),
+        item_table = items,
+        plugin = _zen_plugin,
+        hide_footer_cancel = true,
+        callback = function()
+            local ordered = {}
+            for _i, item in ipairs(items) do
+                if item._zen_order_key then ordered[#ordered + 1] = item._zen_order_key end
+            end
+            set_tags_manual_order(ordered)
+            rebuild_root_menu("tags", menu or _tags_menu)
+        end,
+    }
+end
 
 -------------------------------------------------------------------------------
 -- showGroupSortDialog: show sort dialog for a group view
@@ -697,6 +821,9 @@ local function showGroupSortDialog(tab_id, menu)
         { key = "title_natural", text = icons.title .. "  " .. _("Title natural") },
         { key = "count", text = icons.sort_numeric .. "  " .. _("Book count") },
     }
+    if tab_id == "tags" then
+        options[#options + 1] = { key = "manual", text = icons.sort .. "  " .. _("Manual order") }
+    end
     for _i, option in ipairs(options) do
         local active = current == option.key
         buttons[#buttons + 1] = {{
@@ -705,6 +832,10 @@ local function showGroupSortDialog(tab_id, menu)
             enabled = not active,
             callback = function()
                 UIManager:close(sort_dialog)
+                if option.key == "manual" then
+                    showManualTagsOrder(menu)
+                    return
+                end
                 set_group_collate(tab_id, option.key)
                 rebuild()
             end,
@@ -875,6 +1006,42 @@ end
 -- files: list of file paths
 -------------------------------------------------------------------------------
 local showDetailView
+
+local function showManualTagBooksOrder(group_name, files, current_collate, current_reverse, on_change)
+    local _ = require("gettext")
+    local starting_order
+    local saved_order = get_tag_books_manual_order(group_name)
+    if #saved_order > 0 then
+        starting_order = apply_manual_path_order(files, saved_order)
+    else
+        starting_order = sortDetailFiles(files,
+            current_collate == "manual" and "title" or current_collate,
+            current_reverse)
+    end
+    starting_order = apply_status_filter(starting_order, "tags")
+
+    local items = {}
+    for _i, path in ipairs(starting_order or {}) do
+        local display = (path:match("([^/]+)$") or path):gsub("%.[^%.]+$", "")
+        items[#items + 1] = { text = display, orig_item = path, _zen_order_key = path }
+    end
+    local ArrangeList = require("common/ui/zen_arrange_list")
+    ArrangeList.show{
+        title = _("Order books in tag manually") .. ": " .. group_name,
+        item_table = items,
+        plugin = _zen_plugin,
+        hide_footer_cancel = true,
+        callback = function()
+            local ordered = {}
+            for _i, item in ipairs(items) do
+                if item._zen_order_key then ordered[#ordered + 1] = item._zen_order_key end
+            end
+            set_tag_books_manual_order(group_name, ordered)
+            if type(on_change) == "function" then on_change(ordered) end
+        end,
+    }
+end
+
 local function showDetailSortDialog(group_name, tab_id, menu, files, reload_files)
     local _ = require("gettext")
     local ButtonDialog = require("ui/widget/buttondialog")
@@ -899,6 +1066,9 @@ local function showDetailSortDialog(group_name, tab_id, menu, files, reload_file
         { key = "strcoll",       text = icons.filename .. "  " .. _("Filename") },
         { key = "access",        text = icons.calendar .. "  " .. _("Recently read") },
     }
+    if tab_id == "tags" then
+        SORT_OPTIONS[#SORT_OPTIONS + 1] = { key = "manual", text = icons.sort .. "  " .. _("Manual order") }
+    end
 
     local function rebuildMenu(collate, reverse)
         if not (menu and files) then return end
@@ -944,6 +1114,15 @@ local function showDetailSortDialog(group_name, tab_id, menu, files, reload_file
             align    = "left",
             enabled  = not is_active,
             callback = function()
+                if opt.key == "manual" then
+                    UIManager:close(sort_dialog)
+                    set_detail_collate(tab_id, group_name, "manual")
+                    set_detail_reverse(tab_id, group_name, false)
+                    rebuildMenu("manual", false)
+                    showManualTagBooksOrder(group_name, files, cur_collate, cur_reverse,
+                        function() rebuildMenu("manual", false) end)
+                    return
+                end
                 set_detail_collate(tab_id, group_name, opt.key)
                 UIManager:close(sort_dialog)
                 rebuildMenu(opt.key, cur_reverse)
@@ -1179,7 +1358,12 @@ showDetailView = function(group_item, injectNavbar, tab_id, navbar_tab_id, opene
     local function buildItems()
         local cur_collate = get_detail_collate(tab_id, group_name, default_collate)
         local cur_reverse = get_detail_reverse(tab_id, group_name, reverse_fallback)
-        sorted_files = apply_status_filter(sortDetailFiles(files, cur_collate, cur_reverse), tab_id)
+        if tab_id == "tags" and cur_collate == "manual" then
+            sorted_files = apply_manual_path_order(files, get_tag_books_manual_order(group_name))
+        else
+            sorted_files = sortDetailFiles(files, cur_collate, cur_reverse)
+        end
+        sorted_files = apply_status_filter(sorted_files, tab_id)
         local book_items = {}
         for _i, fpath in ipairs(sorted_files) do
             local fname = fpath:match("([^/]+)$") or fpath
