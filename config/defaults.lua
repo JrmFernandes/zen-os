@@ -493,6 +493,8 @@ local defaults = {
             collate = "title",
             reverse = false,
         },
+        tags_manual_order = {},
+        tag_books_manual_order = {},
         detail_collate = {
             authors = {},
             series = {},
